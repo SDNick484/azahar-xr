@@ -18,7 +18,7 @@ Early. Written and unit tested on a ThinkPad (Gentoo, Xorg, MATE) for the VITURE
 |---|---|
 | Output detection, SBS switch checks, config edit and restore | unit tested |
 | Stereo picture on VITURE Pro XR | confirmed 2026-12-24 with Super Mario 3D Land (Xorg, Azahar built from source) |
-| Moving the full screen game to the glasses (X11) | not yet confirmed on the glasses |
+| Moving the full screen game to the glasses (X11) | confirmed 2026-12-24 (Xorg, MATE) |
 | XREAL (Air 2 Pro and others with a 3840x1080 SBS mode) | untested; nothing in the launcher is VITURE specific |
 | Steam Deck, Desktop Mode and Game Mode | untested; see below |
 | Wayland desktops | no window placement; use `--no-place` |
