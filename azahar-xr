@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""azahar-xr: play 3DS games in stereoscopic 3D on XR glasses (Viture, XREAL).
+
+Starts Azahar in "Side by Side Full Width" stereo and shows the game full
+screen on the glasses' 3840x1080 output: left half to the left eye, right half
+to the right eye. The picture is fixed to the head (no head tracking).
+
+What it does, in order:
+  1. Finds a 3840x1080 output. If there is none, asks XRLinuxDriver to switch
+     the glasses to SBS mode and waits for the output to appear.
+  2. Sets the stereo mode (and a 3D depth, if none is set) in Azahar's
+     qt-config.ini.
+  3. Runs Azahar with --fullscreen. Whenever Azahar's window is full screen
+     somewhere other than the glasses, moves it to the glasses, so the game
+     list stays on the ordinary display and the game goes to the glasses.
+  4. At exit, puts the stereo mode back and, if it switched the glasses,
+     switches them back to 1080p.
+
+Standard library only. X11 for the output lookup and window move; under
+gamescope (Steam Deck Game Mode) or Wayland use --no-place.
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+SBS_W, SBS_H = 3840, 1080
+SBS_FULL = "2"  # Settings::StereoRenderOption::SideBySideFull
+DRIVER_FRESH_S = 5
+SWITCH_WAIT_S = 8.0
+
+
+def note(msg):
+    print(f"azahar-xr: {msg}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- outputs
+
+_OUTPUT_RE = re.compile(r"^(\S+) connected (?:primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
+
+
+def parse_xrandr(text):
+    """[(name, w, h, x, y)] for every connected output that has a mode set."""
+    outs = []
+    for line in text.splitlines():
+        m = _OUTPUT_RE.match(line)
+        if m:
+            outs.append((m.group(1), *(int(g) for g in m.group(2, 3, 4, 5))))
+    return outs
+
+
+def list_outputs():
+    try:
+        r = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_xrandr(r.stdout) if r.returncode == 0 else []
+
+
+def pick_output(outs, name):
+    for o in outs:
+        if name:
+            if o[0] == name:
+                return o
+        elif (o[1], o[2]) == (SBS_W, SBS_H):
+            return o
+    return None
+
+
+# ----------------------------------------------------------- XRLinuxDriver
+
+
+def driver_dir():
+    return os.environ.get("XRD_XRDRIVER_DIR") or "/dev/shm"
+
+
+def parse_driver_state(text):
+    st = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k in ("heartbeat", "sbs_mode_supported", "sbs_mode_enabled"):
+            st[k] = v.strip()
+    return st
+
+
+def driver_sbs_problem(st, now):
+    """None when the driver can be asked to enable SBS, else the reason."""
+    try:
+        age = abs(now - int(st["heartbeat"]))
+    except (KeyError, ValueError):
+        return "XRLinuxDriver is not running (no heartbeat in its state file)"
+    if age > DRIVER_FRESH_S:
+        return f"XRLinuxDriver is not running (its heartbeat is {age} s old)"
+    if "sbs_mode_supported" not in st:
+        return "XRLinuxDriver reports no glasses connected"
+    if st["sbs_mode_supported"] != "true":
+        return "XRLinuxDriver reports that these glasses cannot switch to SBS"
+    if st.get("sbs_mode_enabled") == "true":
+        return "XRLinuxDriver reports the glasses already in SBS mode"
+    return None
+
+
+def driver_request(text):
+    path = os.path.join(driver_dir(), "xr_driver_control")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def switch_to_sbs(output_name):
+    """Returns (output or None, switched_by_us, reason)."""
+    try:
+        with open(os.path.join(driver_dir(), "xr_driver_state")) as f:
+            st = parse_driver_state(f.read())
+    except OSError:
+        return None, False, "XRLinuxDriver is not running (cannot read its state file)"
+    why = driver_sbs_problem(st, int(time.time()))
+    if why:
+        return None, False, why
+    try:
+        driver_request("sbs_mode=enable\n")
+    except OSError as e:
+        return None, False, f"cannot write the driver's control file: {e}"
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < SWITCH_WAIT_S:
+        time.sleep(0.2)
+        out = pick_output(list_outputs(), None)
+        if out and (not output_name or out[0] == output_name):
+            note(f"switched the glasses to SBS in {time.monotonic() - t0:.1f} s")
+            return out, True, None
+    return None, False, (
+        f"asked XRLinuxDriver to switch the glasses to SBS, but no {SBS_W}x{SBS_H} "
+        f"output appeared within {SWITCH_WAIT_S:.0f} s"
+    )
+
+
+# ------------------------------------------------------------ Azahar config
+
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "azahar-emu", "qt-config.ini")
+
+
+def ini_get(text, section, key):
+    in_sec = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_sec = s == f"[{section}]"
+        elif in_sec and s.partition("=")[0] == key and "=" in s:
+            return s.partition("=")[2]
+    return None
+
+
+def ini_set(text, section, key, value):
+    """Set key=value in [section] (value None removes the key); other lines untouched."""
+    lines = text.splitlines()
+    out, in_sec, done, seen_sec = [], False, False, False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("["):
+            if in_sec and not done and value is not None:
+                # insert before the blank lines that end the section
+                i = len(out)
+                while i > 0 and not out[i - 1].strip():
+                    i -= 1
+                out.insert(i, f"{key}={value}")
+                done = True
+            in_sec = s == f"[{section}]"
+            seen_sec = seen_sec or in_sec
+        elif in_sec and "=" in s and s.partition("=")[0] == key:
+            if value is not None and not done:
+                out.append(f"{key}={value}")
+            done = True
+            continue
+        out.append(line)
+    if not done and value is not None:
+        if not seen_sec:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(f"[{section}]")
+        out.append(f"{key}={value}")
+    return "\n".join(out) + "\n"
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".azahar-xr.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+RESTORE_KEYS = ("render_3d", "render_3d\\default")
+
+
+def apply_config(path, depth, swap_eyes):
+    """Returns the saved values to hand to restore_config."""
+    text = read_text(path)
+    saved = {k: ini_get(text, "Layout", k) for k in RESTORE_KEYS}
+    text = ini_set(text, "Layout", "render_3d", SBS_FULL)
+    text = ini_set(text, "Layout", "render_3d\\default", "false")
+    cur = ini_get(text, "Layout", "factor_3d")
+    if depth is None and cur in (None, "0"):
+        depth = 50
+    if depth is not None:
+        text = ini_set(text, "Layout", "factor_3d", str(depth))
+        text = ini_set(text, "Layout", "factor_3d\\default", "false")
+    if swap_eyes is not None:
+        text = ini_set(text, "Layout", "swap_eyes_3d", "true" if swap_eyes else "false")
+        text = ini_set(text, "Layout", "swap_eyes_3d\\default", "false" if swap_eyes else "true")
+    write_text(path, text)
+    return saved
+
+
+def restore_config(path, saved):
+    text = read_text(path)  # Azahar rewrote it at exit
+    for k in RESTORE_KEYS:
+        text = ini_set(text, "Layout", k, saved[k])
+    write_text(path, text)
+
+
+# ------------------------------------------------------------ window placer
+
+
+class _ClientMessage(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("xclient", _ClientMessage), ("pad", ctypes.c_long * 24)]
+
+
+_ERR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class Placer:
+    """Keeps a process's full-screen windows on one rectangle of the X screen."""
+
+    def __init__(self):
+        name = ctypes.util.find_library("X11")
+        if not name:
+            raise OSError("libX11 not found")
+        x = self.x = ctypes.CDLL(name)
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XInternAtom.restype = ctypes.c_ulong
+        x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x.XFree.argtypes = [ctypes.c_void_p]
+        x.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ]
+        x.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        x.XMoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+        x.XSendEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long,
+            ctypes.POINTER(_XEvent),
+        ]
+        x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        # Xlib's default error handler exits the process; a window that closes
+        # between two calls must not take the launcher down.
+        self._handler = _ERR_HANDLER(lambda d, e: 0)
+        x.XSetErrorHandler(self._handler)
+        self.d = x.XOpenDisplay(None)
+        if not self.d:
+            raise OSError("cannot open the X display")
+        self.root = x.XDefaultRootWindow(self.d)
+        self.a_clients = self._atom("_NET_CLIENT_LIST")
+        self.a_pid = self._atom("_NET_WM_PID")
+        self.a_state = self._atom("_NET_WM_STATE")
+        self.a_full = self._atom("_NET_WM_STATE_FULLSCREEN")
+
+    def _atom(self, name):
+        return self.x.XInternAtom(self.d, name.encode(), 0)
+
+    def _prop(self, win, atom):
+        """A format-32 property as a list of ints ([] when absent)."""
+        typ, fmt = ctypes.c_ulong(), ctypes.c_int()
+        n, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        rc = self.x.XGetWindowProperty(
+            self.d, win, atom, 0, 4096, 0, 0,
+            ctypes.byref(typ), ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(left),
+            ctypes.byref(data),
+        )
+        if rc != 0 or not data:
+            return []
+        try:
+            if fmt.value != 32:
+                return []
+            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+            return [arr[i] for i in range(n.value)]
+        finally:
+            self.x.XFree(data)
+
+    def _center(self, win):
+        root, x, y = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int()
+        w, h, bw, depth = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        if not self.x.XGetGeometry(
+            self.d, win, ctypes.byref(root), ctypes.byref(x), ctypes.byref(y),
+            ctypes.byref(w), ctypes.byref(h), ctypes.byref(bw), ctypes.byref(depth),
+        ):
+            return None
+        rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        if not self.x.XTranslateCoordinates(
+            self.d, win, self.root, 0, 0, ctypes.byref(rx), ctypes.byref(ry),
+            ctypes.byref(child),
+        ):
+            return None
+        return rx.value + w.value // 2, ry.value + h.value // 2
+
+    def _set_fullscreen(self, win, on):
+        ev = _XEvent()
+        c = ev.xclient
+        c.type = 33  # ClientMessage
+        c.window = win
+        c.message_type = self.a_state
+        c.format = 32
+        c.data[0] = 1 if on else 0  # _NET_WM_STATE_ADD / _REMOVE
+        c.data[1] = self.a_full
+        c.data[3] = 2  # source: pager
+        mask = (1 << 20) | (1 << 19)  # SubstructureRedirect | SubstructureNotify
+        self.x.XSendEvent(self.d, self.root, 0, mask, ctypes.byref(ev))
+        self.x.XSync(self.d, 0)
+
+    def step(self, pids, rect):
+        """One pass; returns how many windows it moved."""
+        x0, y0, w, h = rect
+        moved = 0
+        for win in self._prop(self.root, self.a_clients):
+            pid = self._prop(win, self.a_pid)
+            if not pid or pid[0] not in pids:
+                continue
+            if self.a_full not in self._prop(win, self.a_state):
+                continue
+            c = self._center(win)
+            if c is None or (x0 <= c[0] < x0 + w and y0 <= c[1] < y0 + h):
+                continue
+            self._set_fullscreen(win, False)
+            time.sleep(0.25)
+            self.x.XMoveWindow(self.d, win, x0 + 40, y0 + 40)
+            self.x.XSync(self.d, 0)
+            time.sleep(0.25)
+            self._set_fullscreen(win, True)
+            time.sleep(0.5)
+            moved += 1
+        return moved
+
+
+def child_pids(pid):
+    """pid and its descendants (an AppImage or wrapper script forks the real one)."""
+    pids, frontier = {pid}, [pid]
+    while frontier:
+        p = frontier.pop()
+        try:
+            for t in os.listdir(f"/proc/{p}/task"):
+                with open(f"/proc/{p}/task/{t}/children") as f:
+                    for c in f.read().split():
+                        if int(c) not in pids:
+                            pids.add(int(c))
+                            frontier.append(int(c))
+        except (OSError, ValueError):
+            pass
+    return pids
+
+
+def place_loop(placer, proc, rect, stop):
+    said = False
+    while not stop.wait(0.3):
+        try:
+            if placer.step(child_pids(proc.pid), rect) and not said:
+                note("moved the full-screen game to the glasses")
+                said = True
+        except Exception as e:  # never let the helper thread kill a play session
+            note(f"window placement stopped: {e}")
+            return
+
+
+# --------------------------------------------------------------------- main
+
+
+def find_azahar(explicit):
+    here = os.path.dirname(os.path.realpath(__file__))
+    cands = [explicit, os.environ.get("AZAHAR"), shutil.which("azahar"),
+             os.path.join(here, "..", "azahar", "build", "bin", "Release", "azahar")]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.realpath(c)
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="azahar-xr",
+        description="Play 3DS games in stereoscopic 3D on XR glasses with Azahar.",
+        epilog="In Azahar: Ctrl++ / Ctrl+- change the 3D depth, Ctrl+3 toggles 3D, "
+               "F10 cycles the screen layout, F11 or Esc leaves full screen.",
+    )
+    ap.add_argument("rom", nargs="?", help="game to start (omit to pick from Azahar's list)")
+    ap.add_argument("--depth", type=int, metavar="0-100",
+                    help="3D depth slider (default: keep Azahar's value, or 50 if it is 0)")
+    eyes = ap.add_mutually_exclusive_group()
+    eyes.add_argument("--swap-eyes", dest="swap", action="store_true", default=None,
+                      help="left image to the right eye (if depth looks inverted)")
+    eyes.add_argument("--no-swap-eyes", dest="swap", action="store_false")
+    ap.add_argument("--output", metavar="NAME",
+                    help="xrandr output to use, whatever its size (default: the 3840x1080 one)")
+    ap.add_argument("--sbs-switch", choices=("auto", "off"), default="auto",
+                    help="ask XRLinuxDriver to switch the glasses to SBS when needed (default auto)")
+    ap.add_argument("--no-place", action="store_true",
+                    help="do not look for an output or move the window (gamescope, Wayland)")
+    ap.add_argument("--azahar", metavar="PATH", help="Azahar binary or AppImage")
+    ap.add_argument("--config", metavar="FILE", help="Azahar's qt-config.ini")
+    args = ap.parse_args(argv)
+    if args.depth is not None and not 0 <= args.depth <= 100:
+        ap.error("--depth must be 0 to 100")
+
+    exe = find_azahar(args.azahar)
+    if not exe:
+        note("Azahar not found; pass --azahar PATH or set AZAHAR")
+        return 2
+
+    out, switched = None, False
+    if not args.no_place:
+        outs = list_outputs()
+        out = pick_output(outs, args.output)
+        need_switch = out is None or (args.output and (out[1], out[2]) == (1920, 1080))
+        if need_switch and args.sbs_switch == "auto":
+            got, switched, why = switch_to_sbs(args.output)
+            out = got or out
+            if not got and out is None:
+                note(f"no {SBS_W}x{SBS_H} output was found; switch the glasses to SBS mode")
+                note(f"automatic SBS switch: {why}")
+        if out is None:
+            if need_switch and args.sbs_switch != "auto":
+                note(f"no {SBS_W}x{SBS_H} output was found; switch the glasses to SBS mode")
+            note("outputs: " + (", ".join(f"{o[0]} ({o[1]}x{o[2]})" for o in outs) or "none"))
+            note("(--no-place starts Azahar in stereo without looking for the glasses)")
+            return 1
+        note(f"glasses: {out[0]} {out[1]}x{out[2]} at +{out[3]}+{out[4]}")
+
+    cfg = args.config or config_path()
+    saved = apply_config(cfg, args.depth, args.swap)
+    stop = threading.Event()
+    rc = 1
+    try:
+        cmd = [exe, "--fullscreen"] + ([args.rom] if args.rom else [])
+        proc = subprocess.Popen(cmd)
+        if out is not None:
+            try:
+                placer = Placer()
+                threading.Thread(
+                    target=place_loop, daemon=True,
+                    args=(placer, proc, (out[3], out[4], out[1], out[2]), stop),
+                ).start()
+            except OSError as e:
+                note(f"cannot move the window for you ({e}); drag it to the glasses, then F11")
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            rc = proc.wait()
+    finally:
+        stop.set()
+        restore_config(cfg, saved)
+        if switched:
+            try:
+                driver_request("sbs_mode=disable\n")
+                note("asked XRLinuxDriver to switch the glasses back to 1080p")
+            except OSError:
+                pass
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
