@@ -68,7 +68,9 @@ the screen layout, and F11 or Esc leaves full screen.
 
 Not tested yet. What is expected:
 
-- Desktop Mode: should work as on any X11 desktop.
+- Desktop Mode: a Wayland session (Plasma) by default since SteamOS 3.8, so the launcher cannot
+  place the window; use `--no-place` and put the game on the glasses yourself. An X11 session can
+  still be chosen in Steam's developer settings, and there it should work as on any X11 desktop.
 - Game Mode: gamescope owns the display, so run with `--no-place` and switch the glasses to SBS
   yourself. Whether gamescope passes a 3840x1080 frame to the glasses unscaled is the open
   question.
