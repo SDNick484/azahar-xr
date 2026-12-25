@@ -129,18 +129,18 @@ gamepad layout. The launcher notices gamescope and skips the output lookup and w
 - gamescope lights one display at a time: with the glasses plugged in, the Deck's own screen is
   off.
 
-**Desktop Mode** (KDE Plasma on Wayland) shows the picture correctly, and the launcher moves the
-game to the glasses by itself, but the Deck's own controls do not reach the game: Steam keeps
-sending them as its desktop keyboard and mouse layout, even when the game is started from a Steam
-shortcut. B is Esc in that layout, which makes Azahar leave full screen. A separate controller or
-a keyboard is not affected.
+**Desktop Mode** is KDE Plasma on Wayland, the default since SteamOS 3.8 (an X11 session can
+still be chosen in Steam's developer settings). It shows the picture correctly, and the launcher
+moves the game to the glasses by itself, but the Deck's own controls do not reach the game:
+Steam keeps sending them as its desktop keyboard and mouse layout, even when the game is started
+from a Steam shortcut. B is Esc in that layout, which makes Azahar leave full screen.
 
 **Startup crash.** On the Deck, stock Azahar from Flathub crashed at startup in 8 of 16 runs
 (`malloc(): unaligned tcache chunk detected`, or a segmentation fault), with or without a game.
 With SDL's raw HID controller drivers turned off (`SDL_JOYSTICK_HIDAPI=0`) it started 16 times
-out of 16, and it also never crashed without access to `/dev/hidraw*`. The launcher therefore
-sets that variable on SteamOS. Controllers still work through the ordinary input devices,
-Steam's virtual gamepad included. Which HID device sets it off (the Deck's own controller or the
+out of 16, and 10 times out of 10 with no access to input devices at all. The launcher therefore
+sets that variable on SteamOS. Steam's virtual gamepad does not need those drivers: it is what
+the game was played with. Which HID device sets the crash off (the Deck's own controller or the
 glasses) has not been narrowed down.
 
 **Top screen on the glasses, bottom screen on the Deck.** Tried by hand in Desktop Mode, and it
