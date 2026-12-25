@@ -209,6 +209,18 @@ def write_text(path, text):
 
 RESTORE_KEYS = ("render_3d", "render_3d\\default")
 
+# Qt writes a number either plainly or as a serialized QVariant, a type word and then the
+# value's bytes: @Variant(\0\0\0\x84\0\0\0\0\0\0\0\0) is zero.
+_VARIANT_ZERO = re.compile(r"@Variant\(\\0\\0\\0\\x[0-9a-fA-F]{1,2}(?:\\0)+\)")
+
+
+def depth_is_zero(text):
+    """True when Azahar would start with the 3D slider at 0, which shows no depth."""
+    if ini_get(text, "Layout", "factor_3d\\default") == "true":
+        return True  # Azahar ignores the stored value and uses its default, 0
+    cur = ini_get(text, "Layout", "factor_3d")
+    return cur is None or cur == "0" or bool(_VARIANT_ZERO.fullmatch(cur))
+
 
 def apply_config(path, depth, swap_eyes):
     """Returns the saved values to hand to restore_config."""
@@ -216,8 +228,7 @@ def apply_config(path, depth, swap_eyes):
     saved = {k: ini_get(text, "Layout", k) for k in RESTORE_KEYS}
     text = ini_set(text, "Layout", "render_3d", SBS_FULL)
     text = ini_set(text, "Layout", "render_3d\\default", "false")
-    cur = ini_get(text, "Layout", "factor_3d")
-    if depth is None and cur in (None, "0"):
+    if depth is None and depth_is_zero(text):
         depth = 50
     if depth is not None:
         text = ini_set(text, "Layout", "factor_3d", str(depth))

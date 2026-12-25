@@ -101,3 +101,23 @@ def test_apply_keeps_a_set_depth_and_handles_no_file(tmp_path):
     assert ax.ini_get(p.read_text(), "Layout", "factor_3d") == "80"
     ax.apply_config(str(p), 30, None)
     assert ax.ini_get(p.read_text(), "Layout", "factor_3d") == "30"
+
+
+def test_depth_zero_in_qt_variant_form():
+    zero = "@Variant(\\0\\0\\0\\x84\\0\\0\\0\\0\\0\\0\\0\\0)"
+    two = "@Variant(\\0\\0\\0\\x84\\0\\0\\0\\0\\0\\0\\0\\x2)"
+    assert ax.depth_is_zero(f"[Layout]\nfactor_3d={zero}\nfactor_3d\\default=false\n")
+    assert not ax.depth_is_zero(f"[Layout]\nfactor_3d={two}\nfactor_3d\\default=false\n")
+    assert ax.depth_is_zero(f"[Layout]\nfactor_3d={two}\nfactor_3d\\default=true\n")
+    assert not ax.depth_is_zero("[Layout]\nfactor_3d=80\n")
+    assert ax.depth_is_zero("")
+
+
+def test_apply_sets_depth_over_a_variant_zero(tmp_path):
+    p = tmp_path / "qt-config.ini"
+    zero = "@Variant(\\0\\0\\0\\x84\\0\\0\\0\\0\\0\\0\\0\\0)"
+    p.write_text(f"[Layout]\nfactor_3d={zero}\nfactor_3d\\default=true\n")
+    ax.apply_config(str(p), None, None)
+    t = p.read_text()
+    assert ax.ini_get(t, "Layout", "factor_3d") == "50"
+    assert ax.ini_get(t, "Layout", "factor_3d\\default") == "false"
