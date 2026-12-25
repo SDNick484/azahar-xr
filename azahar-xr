@@ -32,6 +32,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -42,6 +43,11 @@ SBS_FULL = "2"  # Settings::StereoRenderOption::SideBySideFull
 DRIVER_FRESH_S = 5
 SWITCH_WAIT_S = 8.0
 BUTTON_WAIT_S = 60.0
+EARLY_CRASH_S = 20.0
+MAX_STARTS = 6
+WIDEN_AFTER_S = 1.5   # after Azahar's game list thread appears
+WIDEN_LATEST_S = 15.0  # after Azahar is started, whatever has been seen
+POOL_THREAD = "Thread (pooled)"  # the name Qt gives the thread that fills the game list
 FLATPAK_ID = "org.azahar_emu.Azahar"
 ROM_EXTS = (".3ds", ".3dsx", ".cci", ".cxi", ".cia", ".app", ".zcci", ".zcxi", ".z3dsx")
 
@@ -225,14 +231,149 @@ def find_install(explicit, env, home, which=shutil.which, here=None):
     return None
 
 
-def launch_command(kind, prefix, extra_env, env, rom):
+def launch_command(kind, prefix, env, rom):
     """(argv, environment) that start Azahar full screen."""
     tail = ["--fullscreen"] + ([rom] if rom else [])
     if kind == "flatpak":
-        # --env reaches the app whatever flatpak does with the host environment.
-        sets = [f"--env={k}={v}" for k, v in sorted(extra_env.items())]
-        return prefix + sets + [FLATPAK_ID] + tail, dict(env)
-    return prefix + tail, {**env, **extra_env}
+        # The app's own wrapper script is skipped: when Azahar crashes it puts up a dialog
+        # and waits, which would hold up starting Azahar again. What else the wrapper does
+        # (a higher limit on open files, two variables removed) is done here.
+        keep = {k: v for k, v in env.items() if k not in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES")}
+        return prefix + ["--command=azahar", FLATPAK_ID] + tail, keep
+    return prefix + tail, dict(env)
+
+
+def raise_file_limit():
+    """What the Flatpak's wrapper does with prlimit: Azahar opens many files at once."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
+_CRASH_SIGNALS = (signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE)
+
+
+def crashed_early(rc, seconds):
+    """True when Azahar died of a crash signal before it could have been playing for long.
+
+    A direct child reports -signal, and "flatpak run" reports 128 + signal.
+    """
+    if seconds >= EARLY_CRASH_S:
+        return False
+    return any(rc in (-int(sig), 128 + int(sig)) for sig in _CRASH_SIGNALS)
+
+
+# Azahar 2127.1.1 has a race in its startup. Showing the main window starts a thread that
+# fills the game list, and that thread looks up theme icons; the next thing the main thread
+# does is reset the icon theme (GMainWindow::showEvent and UpdateUITheme in citra_qt.cpp).
+# Qt's icon loader is not made for that, so Azahar often crashes within a second. On a Steam
+# Deck it crashed in 23 starts of 24, but in 1 of 62 when its start was limited to the two
+# hardware threads of one CPU core. So Azahar is started on one such pair, is given all
+# its CPUs back once the game list thread has been around for a moment, and is started
+# again if it crashes all the same.
+
+
+def parse_cpu_list(text):
+    """"0-1" or "0,4" or "2-3,6" from sysfs, as a set of CPU numbers."""
+    cpus = set()
+    for part in text.strip().split(","):
+        lo, _, hi = part.partition("-")
+        try:
+            cpus.update(range(int(lo), int(hi or lo) + 1))
+        except ValueError:
+            pass
+    return cpus
+
+
+def sibling_pairs(allowed, root="/sys/devices/system/cpu"):
+    """Pairs of allowed CPUs that are two hardware threads of one core, lowest first."""
+    pairs = set()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    for name in names:
+        if not re.fullmatch(r"cpu\d+", name):
+            continue
+        sibs = sorted(parse_cpu_list(read_text(f"{root}/{name}/topology/thread_siblings_list")
+                                     or "") & set(allowed))
+        if len(sibs) >= 2:
+            pairs.add((sibs[0], sibs[1]))
+    return sorted(pairs)
+
+
+def start_cpus(attempt, pairs):
+    """The CPUs to start Azahar on, or None for all of them.
+
+    Odd tries use a pair (a different one each time, the last pair first: the first CPUs
+    are the busiest), and even tries use every CPU, in case the pair is what does not suit
+    this machine.
+    """
+    if not pairs or attempt % 2 == 0:
+        return None
+    return set(pairs[-1 - (attempt // 2) % len(pairs)])
+
+
+def set_affinity(pid, cpus):
+    """Move every thread of pid to cpus. False when pid is gone or not ours."""
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return False
+    for tid in tids:
+        try:
+            os.sched_setaffinity(int(tid), cpus)
+        except (OSError, ValueError):
+            pass
+    return True
+
+
+def has_pool_thread(pid):
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            if (read_text(f"/proc/{pid}/task/{tid}/comm") or "").strip() == POOL_THREAD:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def widen_when_started(proc, cpus, stop, poll=0.1):
+    """Give Azahar (started on a few CPUs) all of cpus once it is past its risky moment.
+
+    Runs in a thread, and ends when it is done, when proc ends, or when stop is set.
+    """
+    t0 = time.monotonic()
+    seen = None
+    while proc.poll() is None and not stop.is_set():
+        now = time.monotonic()
+        if seen is None and any(has_pool_thread(p) for p in child_pids(proc.pid)):
+            seen = now
+        if (seen is not None and now - seen >= WIDEN_AFTER_S) or now - t0 >= WIDEN_LATEST_S:
+            break
+        time.sleep(poll)
+    # More than once: a thread made while the others were being moved starts on the old CPUs.
+    for pause in (0.0, 0.5, 2.0):
+        if stop.wait(pause) or proc.poll() is not None:
+            return
+        for p in child_pids(proc.pid):
+            set_affinity(p, cpus)
+
+
+def start_azahar(cmd, env, cpus):
+    def before_exec():
+        raise_file_limit()
+        if cpus:
+            try:
+                os.sched_setaffinity(0, cpus)
+            except OSError:
+                pass
+    return subprocess.Popen(cmd, env=env, preexec_fn=before_exec)
 
 
 # -------------------------------------------------------------- environment
@@ -247,23 +388,6 @@ def under_gamescope(env):
 def on_kde_wayland(env):
     return env.get("XDG_SESSION_TYPE") == "wayland" and \
         "KDE" in env.get("XDG_CURRENT_DESKTOP", "").split(":")
-
-
-def is_steamos(os_release_text):
-    return any(line.strip() in ("ID=steamos", 'ID="steamos"')
-               for line in os_release_text.splitlines())
-
-
-def sdl_workaround(env, os_release_text):
-    """Variables to add for Azahar on SteamOS.
-
-    On a Steam Deck (SteamOS 3.9, Azahar 2127.1.1 from Flathub) Azahar crashed at startup about
-    half the time while SDL's raw HID controller drivers were on, and never with them off. Steam's
-    own virtual gamepad does not use them. A value you set yourself is left alone.
-    """
-    if is_steamos(os_release_text) and "SDL_JOYSTICK_HIDAPI" not in env:
-        return {"SDL_JOYSTICK_HIDAPI": "0"}
-    return {}
 
 
 # ------------------------------------------------------------------- games
@@ -704,11 +828,12 @@ def child_pids(pid):
     return pids
 
 
-def place_loop(placer, proc, rect, stop, wm_class=None):
+def place_loop(placer, procs, rect, stop, wm_class=None):
+    """procs is a list whose last item is the running Azahar (it may be started again)."""
     said = False
     while not stop.wait(0.3):
         try:
-            if placer.step(child_pids(proc.pid), rect, wm_class) and not said:
+            if placer.step(child_pids(procs[-1].pid), rect, wm_class) and not said:
                 note("moved the full-screen game to the glasses")
                 said = True
         except Exception as e:  # never let the helper thread kill a play session
@@ -808,10 +933,6 @@ class KWinPlacer:
 # --------------------------------------------------------------------- main
 
 
-def read_os_release():
-    return read_text("/etc/os-release") or read_text("/usr/lib/os-release")
-
-
 def find_glasses(args):
     """(output or None, switched_by_us); says what is wrong when there is no output."""
     outs = list_outputs()
@@ -837,7 +958,7 @@ def find_glasses(args):
     return out, False
 
 
-def start_placer(out, proc, stop, kind, env):
+def start_placer(out, procs, stop, kind, env):
     """Starts whatever can move the window here; returns a KWinPlacer to close, or None."""
     manual = "move it to the glasses yourself, then F11"
     if on_kde_wayland(env):
@@ -853,7 +974,7 @@ def start_placer(out, proc, stop, kind, env):
         return None
     threading.Thread(
         target=place_loop, daemon=True,
-        args=(placer, proc, (out[3], out[4], out[1], out[2]), stop,
+        args=(placer, procs, (out[3], out[4], out[1], out[2]), stop,
               "azahar" if kind == "flatpak" else None),
     ).start()
     return None
@@ -945,20 +1066,54 @@ def main(argv=None):
     stop = threading.Event()
     kwin = None
     rc = 1
+
+    class Stopped(Exception):
+        pass
+
+    def on_signal(signum, frame):
+        raise Stopped()
+
+    # Steam stops a game by signalling this process: without these, the settings would not
+    # be put back and Azahar could be left running inside its Flatpak.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+
+    procs = []
     try:
-        cmd, child_env = launch_command(
-            kind, prefix, sdl_workaround(env, read_os_release()), env, game)
-        proc = subprocess.Popen(cmd, env=child_env)
-        if out is not None:
-            kwin = start_placer(out, proc, stop, kind, env)
-        try:
-            rc = proc.wait()
-        except KeyboardInterrupt:
+        all_cpus = os.sched_getaffinity(0)
+        pairs = sibling_pairs(all_cpus)
+        cmd, child_env = launch_command(kind, prefix, env, game)
+        for attempt in range(1, MAX_STARTS + 1):
+            cpus = start_cpus(attempt, pairs)
+            t0 = time.monotonic()
+            procs.append(start_azahar(cmd, child_env, cpus))
+            if cpus:
+                threading.Thread(target=widen_when_started, args=(procs[-1], all_cpus, stop),
+                                 daemon=True).start()
+            if out is not None and attempt == 1:
+                kwin = start_placer(out, procs, stop, kind, env)
+            rc = procs[-1].wait()
+            ran = time.monotonic() - t0
+            if not crashed_early(rc, ran):
+                break
+            if attempt < MAX_STARTS:
+                note(f"Azahar crashed {ran:.0f} s after starting (a known fault in its startup); "
+                     f"starting it again, try {attempt + 1} of {MAX_STARTS}")
+            else:
+                note(f"Azahar crashed at startup {MAX_STARTS} times in a row; giving up")
+    except (KeyboardInterrupt, Stopped):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)  # finish the clean-up below undisturbed
+        if procs:
             if kind == "flatpak":  # stopping "flatpak run" leaves the app inside running
                 subprocess.run(["flatpak", "kill", FLATPAK_ID], capture_output=True)
             else:
-                proc.terminate()
-            rc = proc.wait()
+                procs[-1].terminate()
+            try:
+                rc = procs[-1].wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                procs[-1].kill()
+                rc = procs[-1].wait()
     finally:
         stop.set()
         if kwin:
@@ -970,7 +1125,7 @@ def main(argv=None):
                 note("asked XRLinuxDriver to switch the glasses back to 1080p")
             except OSError:
                 pass
-    return rc
+    return rc if rc >= 0 else 128 - rc  # died of a signal: report it as a shell would
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ import importlib.machinery
 import importlib.util
 import os
 
+import pytest
+
 _path = os.path.join(os.path.dirname(__file__), "azahar-xr")
 _loader = importlib.machinery.SourceFileLoader("azahar_xr", _path)
 _spec = importlib.util.spec_from_loader("azahar_xr", _loader)
@@ -179,14 +181,132 @@ def test_find_install_appimage_and_order(tmp_path):
 
 
 def test_launch_command():
-    cmd, env = ax.launch_command("flatpak", ["flatpak", "run"], {"B": "2", "A": "1"},
-                                 {"HOME": "/h"}, "/r/game.3ds")
-    assert cmd == ["flatpak", "run", "--env=A=1", "--env=B=2", ax.FLATPAK_ID,
-                   "--fullscreen", "/r/game.3ds"]
-    assert env == {"HOME": "/h"}
-    cmd, env = ax.launch_command("binary", ["/usr/bin/azahar"], {"A": "1"}, {"HOME": "/h"}, None)
+    env = {"HOME": "/h", "VK_ICD_FILENAMES": "/x.json", "VK_DRIVER_FILES": "/y.json"}
+    cmd, child = ax.launch_command("flatpak", ["flatpak", "run"], env, "/r/game.3ds")
+    assert cmd == ["flatpak", "run", "--command=azahar", ax.FLATPAK_ID, "--fullscreen",
+                   "/r/game.3ds"]
+    assert child == {"HOME": "/h"}  # as the Flatpak's own wrapper script would leave it
+    cmd, child = ax.launch_command("binary", ["/usr/bin/azahar"], env, None)
     assert cmd == ["/usr/bin/azahar", "--fullscreen"]
-    assert env == {"HOME": "/h", "A": "1"}
+    assert child == env
+
+
+def test_crashed_early():
+    assert ax.crashed_early(134, 2.0) and ax.crashed_early(139, 2.0)  # through flatpak run
+    assert ax.crashed_early(-11, 2.0) and ax.crashed_early(-6, 2.0)   # a direct child
+    assert not ax.crashed_early(0, 2.0) and not ax.crashed_early(1, 2.0)
+    assert not ax.crashed_early(143, 2.0) and not ax.crashed_early(-15, 2.0)  # stopped, not crashed
+    assert not ax.crashed_early(139, ax.EARLY_CRASH_S + 1)  # a crash in the middle of play
+
+
+def _fake_cpus(tmp_path, siblings):
+    for n, text in enumerate(siblings):
+        d = tmp_path / "cpu" / f"cpu{n}" / "topology"
+        d.mkdir(parents=True)
+        (d / "thread_siblings_list").write_text(text + "\n")
+    (tmp_path / "cpu" / "cpufreq").mkdir()
+    return str(tmp_path / "cpu")
+
+
+def test_parse_cpu_list():
+    assert ax.parse_cpu_list("0-1\n") == {0, 1}
+    assert ax.parse_cpu_list("0,4") == {0, 4}
+    assert ax.parse_cpu_list("2-3,6") == {2, 3, 6}
+    assert ax.parse_cpu_list("") == set()
+
+
+def test_sibling_pairs(tmp_path):
+    deck = _fake_cpus(tmp_path, ["0-1", "0-1", "2-3", "2-3", "4-5", "4-5", "6-7", "6-7"])
+    assert ax.sibling_pairs(range(8), deck) == [(0, 1), (2, 3), (4, 5), (6, 7)]
+    assert ax.sibling_pairs({0, 2, 3, 4}, deck) == [(2, 3)]  # only CPUs this process may use
+    assert ax.sibling_pairs(range(8), str(tmp_path / "missing")) == []
+
+
+def test_sibling_pairs_numbered_the_other_way_and_without_smt(tmp_path):
+    split = _fake_cpus(tmp_path / "a", ["0,4", "1,5", "2,6", "3,7", "0,4", "1,5", "2,6", "3,7"])
+    assert ax.sibling_pairs(range(8), split) == [(0, 4), (1, 5), (2, 6), (3, 7)]
+    plain = _fake_cpus(tmp_path / "b", ["0", "1", "2", "3"])
+    assert ax.sibling_pairs(range(4), plain) == []
+
+
+def test_start_cpus_takes_turns():
+    pairs = [(0, 1), (2, 3), (4, 5), (6, 7)]
+    assert ax.start_cpus(1, pairs) == {6, 7}
+    assert ax.start_cpus(2, pairs) is None  # every CPU, in case the pair is the trouble
+    assert ax.start_cpus(3, pairs) == {4, 5}
+    assert ax.start_cpus(5, pairs) == {2, 3}
+    assert ax.start_cpus(1, []) is None
+    assert ax.start_cpus(3, [(0, 1)]) == {0, 1}
+
+
+def _wait_for(check, seconds=5.0):
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_has_pool_thread():
+    import subprocess
+    import sys
+    code = ("import ctypes, time; ctypes.CDLL(None).prctl(15, %r, 0, 0, 0); time.sleep(30)"
+            % ax.POOL_THREAD.encode())
+    named = subprocess.Popen([sys.executable, "-c", code])
+    plain = subprocess.Popen(["sleep", "30"])
+    try:
+        assert _wait_for(lambda: ax.has_pool_thread(named.pid))
+        assert not ax.has_pool_thread(plain.pid)
+    finally:
+        named.kill(), plain.kill()
+        named.wait(), plain.wait()
+    assert not ax.has_pool_thread(named.pid)  # gone
+
+
+@pytest.mark.parametrize("pool_thread", [True, False])
+def test_azahar_starts_on_few_cpus_and_gets_them_all_back(monkeypatch, pool_thread):
+    import sys
+    import threading
+    import time
+    every = os.sched_getaffinity(0)
+    if len(every) < 2:
+        pytest.skip("needs two CPUs")
+    few = {min(every)}
+    monkeypatch.setattr(ax, "WIDEN_AFTER_S", 0.3)
+    monkeypatch.setattr(ax, "WIDEN_LATEST_S", 30.0 if pool_thread else 0.6)
+    code = "import ctypes, time; time.sleep(0.4);"
+    if pool_thread:
+        code += "ctypes.CDLL(None).prctl(15, %r, 0, 0, 0);" % ax.POOL_THREAD.encode()
+    proc = ax.start_azahar([sys.executable, "-c", code + "time.sleep(30)"], dict(os.environ), few)
+    stop = threading.Event()
+    try:
+        assert _wait_for(lambda: os.sched_getaffinity(proc.pid) == few)
+        t0 = time.monotonic()
+        th = threading.Thread(target=ax.widen_when_started, args=(proc, every, stop), daemon=True)
+        th.start()
+        time.sleep(0.25)
+        assert os.sched_getaffinity(proc.pid) == few  # not before its risky moment is over
+        assert _wait_for(lambda: os.sched_getaffinity(proc.pid) == every)
+        assert time.monotonic() - t0 >= (0.6 if pool_thread else 0.5)
+    finally:
+        stop.set()
+        proc.kill()
+        proc.wait()
+    th.join(timeout=5)
+    assert not th.is_alive()
+
+
+def test_widening_stops_when_azahar_ends(monkeypatch):
+    import threading
+    proc = ax.start_azahar(["true"], dict(os.environ), None)
+    proc.wait()
+    th = threading.Thread(target=ax.widen_when_started,
+                          args=(proc, os.sched_getaffinity(0), threading.Event()), daemon=True)
+    th.start()
+    th.join(timeout=5)
+    assert not th.is_alive()
 
 
 # -------------------------------------------------------------- environment
@@ -208,17 +328,6 @@ def test_gamescope_reports_its_one_output():
             "gamescope connected 3840x1080+0+0 (normal left inverted right x axis y axis) "
             "120mm x 70mm\n   3840x1080     59.96*+\n")
     assert ax.parse_xrandr(text) == [("gamescope", 3840, 1080, 0, 0)]
-
-
-STEAMOS = 'NAME="SteamOS"\nID=steamos\nID_LIKE=arch\nVARIANT_ID=steamdeck\n'
-
-
-def test_sdl_workaround_only_on_steamos_and_never_over_your_own_value():
-    assert ax.sdl_workaround({}, STEAMOS) == {"SDL_JOYSTICK_HIDAPI": "0"}
-    assert ax.sdl_workaround({"SDL_JOYSTICK_HIDAPI": "1"}, STEAMOS) == {}
-    assert ax.sdl_workaround({}, "NAME=Gentoo\nID=gentoo\n") == {}
-    assert ax.sdl_workaround({}, "NAME=x\nVERSION_ID=steamos\n") == {}
-    assert ax.sdl_workaround({}, "") == {}
 
 
 # -------------------------------------------------------------------- games
@@ -400,3 +509,82 @@ def test_installer_installs_and_refuses_a_bad_download(tmp_path):
     assert r.returncode != 0 and "nothing was installed" in r.stderr
     assert open(dest / "azahar-xr").read() == open(_path).read()  # the working copy is kept
     assert [f for f in os.listdir(dest) if f != "azahar-xr"] == []
+
+
+# ------------------------------------------------------------- running it
+
+
+def _fake_azahar(tmp_path, body):
+    exe = tmp_path / "fake" / "azahar"
+    exe.parent.mkdir()
+    exe.write_text("#!/bin/sh\n" + body)
+    exe.chmod(0o755)
+    return str(exe)
+
+
+def _run_launcher(tmp_path, exe, **kw):
+    import subprocess
+    cfg = tmp_path / "qt-config.ini"
+    cfg.write_text(INI)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GAMESCOPE_WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP")}
+    cmd = [_path, "--no-place", "--azahar", exe, "--config", str(cfg)]
+    return cfg, subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True, **kw)
+
+
+def test_a_startup_crash_is_retried_and_settings_are_put_back(tmp_path):
+    count = tmp_path / "count"
+    exe = _fake_azahar(tmp_path, f"""
+n=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {count}
+grep -q '^render_3d=2' {tmp_path}/qt-config.ini || exit 9
+[ $n -le 2 ] && kill -SEGV $$
+exit 0
+""")
+    cfg, p = _run_launcher(tmp_path, exe)
+    _, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    assert count.read_text().strip() == "3"
+    assert err.count("starting it again") == 2
+    assert ax.ini_get(cfg.read_text(), "Layout", "render_3d") == "0"
+
+
+def test_it_gives_up_after_max_starts(tmp_path):
+    count = tmp_path / "count"
+    exe = _fake_azahar(tmp_path, f"echo x >> {count}\nkill -ABRT $$\n")
+    cfg, p = _run_launcher(tmp_path, exe)
+    _, err = p.communicate(timeout=60)
+    assert p.returncode == 134 and "giving up" in err
+    assert len(count.read_text().split()) == ax.MAX_STARTS
+    assert ax.ini_get(cfg.read_text(), "Layout", "render_3d") == "0"
+
+
+def test_an_ordinary_failure_is_not_retried(tmp_path):
+    count = tmp_path / "count"
+    exe = _fake_azahar(tmp_path, f"echo x >> {count}\nexit 3\n")
+    cfg, p = _run_launcher(tmp_path, exe)
+    p.communicate(timeout=60)
+    assert p.returncode == 3 and len(count.read_text().split()) == 1
+
+
+def test_being_stopped_by_steam_stops_azahar_and_puts_settings_back(tmp_path):
+    import signal
+    import time
+    pidfile = tmp_path / "pid"
+    exe = _fake_azahar(tmp_path, f"echo $$ > {pidfile}\nexec sleep 60\n")
+    cfg, p = _run_launcher(tmp_path, exe)
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
+        time.sleep(0.05)
+    assert ax.ini_get(cfg.read_text(), "Layout", "render_3d") == "2"
+    child = int(pidfile.read_text())
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=30)
+    assert ax.ini_get(cfg.read_text(), "Layout", "render_3d") == "0"
+    time.sleep(0.2)
+    try:
+        os.kill(child, 0)
+        alive = open(f"/proc/{child}/stat").read().split()[2] != "Z"
+    except (OSError, IndexError):
+        alive = False
+    assert not alive
