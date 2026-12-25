@@ -22,6 +22,7 @@ on a Steam Deck OLED.
 | Stereo picture on VITURE Pro XR | confirmed 2026-12-24 with Super Mario 3D Land (Xorg, Azahar built from source) |
 | Moving the full screen game to the glasses (X11) | confirmed 2026-12-24 (Xorg, MATE) |
 | Steam Deck, Game Mode | confirmed 2026-12-24, started from a Steam shortcut: correct 3D, unscaled, controls work, about 60 FPS. See [Steam Deck](#steam-deck) |
+| Getting past Azahar's startup crash | confirmed 2026-12-25 on the Deck: 7 starts of 7 from the Steam shortcut, where plain Azahar crashed in 23 of 24. See [Startup crash](#startup-crash) |
 | Steam Deck, Desktop Mode | picture confirmed 2026-12-24 (60 FPS), including the automatic move to the glasses; the Deck's own controls do not reach the game yet |
 | Moving the game to the glasses on KDE Wayland | confirmed 2026-12-24 (Plasma 6.7, Steam Deck Desktop Mode) |
 | Switching the glasses through XRLinuxDriver | confirmed on the ThinkPad; not tried on the Deck, where the driver was not running |
@@ -97,8 +98,13 @@ the screen layout, and F11 or Esc leaves full screen.
 - Under gamescope only, and only if Azahar's controls are still its keyboard defaults: the active
   control profile is bound to Steam's virtual gamepad, as Azahar's own "Auto Map" would do. This
   is kept. A profile you have set up yourself is not touched.
-- On SteamOS, Azahar is started with `SDL_JOYSTICK_HIDAPI=0` (see below). Set the variable
-  yourself to override that.
+- Azahar's first second or two run on two hardware threads of one CPU core, then it gets every
+  CPU back; if it crashes while starting, it is started again, up to 6 times (see
+  [Startup crash](#startup-crash)).
+- The Flatpak is started without its wrapper script, so a crash does not leave a dialog waiting
+  for an answer. The launcher raises the limit on open files as the wrapper would.
+- If the launcher is stopped from outside, as Steam does when you quit a game from its menu, it
+  still stops Azahar and puts the settings back.
 
 ## Steam Deck
 
@@ -122,7 +128,8 @@ gamepad layout. The launcher notices gamescope and skips the output lookup and w
 - Have the glasses in SBS when you start the game. gamescope sets the game's size when it
   starts: 3840x1080 if the glasses are in SBS at that moment. Switching the glasses to 1080p and
   back while the game ran was fine: the game kept its 3840x1080 window and the 3D picture came
-  back. Starting the game in 1080p and switching to SBS afterwards has not been tried.
+  back. Starting the game in 1080p and switching to SBS afterwards worked the one time it was
+  tried.
 - The Steam interface is drawn across the whole 3840x1080 frame while the glasses are in SBS, so
   each eye sees a different half of it. Find the game with the glasses in 1080p, switch them to
   SBS, then press A to start it.
@@ -135,17 +142,39 @@ moves the game to the glasses by itself, but the Deck's own controls do not reac
 Steam keeps sending them as its desktop keyboard and mouse layout, even when the game is started
 from a Steam shortcut. B is Esc in that layout, which makes Azahar leave full screen.
 
-**Startup crash.** On the Deck, stock Azahar from Flathub crashed at startup in 8 of 16 runs
-(`malloc(): unaligned tcache chunk detected`, or a segmentation fault), with or without a game.
-With SDL's raw HID controller drivers turned off (`SDL_JOYSTICK_HIDAPI=0`) it started 16 times
-out of 16, and 10 times out of 10 with no access to input devices at all. The launcher therefore
-sets that variable on SteamOS. Steam's virtual gamepad does not need those drivers: it is what
-the game was played with. Which HID device sets the crash off (the Deck's own controller or the
-glasses) has not been narrowed down.
-
 **Top screen on the glasses, bottom screen on the Deck.** Tried by hand in Desktop Mode, and it
 works: with Azahar's "Separate Windows" layout the top screen fills each eye in stereo and the
 bottom screen, drawn once, fills the Deck's own panel. The launcher does not set this up yet.
+
+
+## Startup crash
+
+Azahar 2127.1.1 often crashes within a second of starting (a segmentation fault, or `malloc():
+unaligned tcache chunk detected`), with or without a game. It is a race inside Azahar: showing
+its main window starts the thread that fills the game list, that thread looks up theme icons,
+and the main thread's next step resets the icon theme under it (`GMainWindow::showEvent` and
+`UpdateUITheme` in `citra_qt.cpp`). A debugger on the Deck showed the game list thread dying in
+Qt's icon lookup just after the main thread had passed the reset, three times out of three.
+
+How often it happens depends on timing, so it comes and goes with small changes such as the
+environment. Measured on a Steam Deck OLED on 2026-12-25, with the Flathub build and the
+environment Steam gives a game:
+
+| How Azahar was started | Crashed |
+|---|---|
+| As it comes, on all 8 hardware threads | 23 of 24 |
+| On the two hardware threads of one core | 1 of 62 |
+| On two threads of different cores | 12 of 16 |
+| On one thread | 19 of 20 |
+
+So the launcher starts Azahar on one such pair, gives it every CPU back about a second and a half
+after the game list thread appears, and starts it again if it crashes anyway. Through the Steam
+shortcut that made 7 clean starts of 7. This works around the fault and does not fix it; it was
+measured on the Deck only, and a CPU without such pairs gets the restarts alone.
+
+An earlier version of this page blamed SDL's raw HID controller drivers and set
+`SDL_JOYSTICK_HIDAPI=0`. That was wrong: turning them off had only shifted the timing on the
+evening it was measured, and a few hours later the same setting crashed 8 starts of 8.
 
 ## Tests
 
